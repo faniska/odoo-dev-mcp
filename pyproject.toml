@@ -1,0 +1,21 @@
+[project]
+name = "odoo-mcp-server"
+version = "1.0.0"
+description = "MCP Server for Odoo Development"
+authors = [{name = "Your Name"}]
+dependencies = [
+    "mcp>=0.4.0",
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "pydantic>=2.5.0",
+    "python-dotenv>=1.0.0",
+    "aiofiles>=23.2.0",
+    "python-multipart>=0.0.6",
+]
+
+[project.scripts]
+odoo-mcp-server = "odoo_mcp_server:main"
+
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"

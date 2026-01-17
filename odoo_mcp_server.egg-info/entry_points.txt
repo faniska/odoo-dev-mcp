@@ -1,0 +1,2 @@
+[console_scripts]
+odoo-mcp-server = odoo_mcp_server:main

@@ -1,0 +1,9 @@
+README.md
+odoo_mcp_server.py
+pyproject.toml
+odoo_mcp_server.egg-info/PKG-INFO
+odoo_mcp_server.egg-info/SOURCES.txt
+odoo_mcp_server.egg-info/dependency_links.txt
+odoo_mcp_server.egg-info/entry_points.txt
+odoo_mcp_server.egg-info/requires.txt
+odoo_mcp_server.egg-info/top_level.txt
