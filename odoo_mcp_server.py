@@ -1089,11 +1089,11 @@ def read_manifest(module_path: Path) -> Dict[str, Any]:
 
 @server.list_tools()
 async def handle_list_tools() -> List[Tool]:
-    """List available tools"""
+    """List available tools with enhanced descriptions for LLM and human understanding"""
     tools = [
         Tool(
             name="get_config",
-            description="Get current Odoo MCP server configuration including cache stats and limits",
+            description="Get server configuration, cache statistics, and path information. Use this to understand the current Odoo environment setup, get projectPath, check cache status, and see configured limits before running other tools.",
             inputSchema={
                 "type": "object",
                 "properties": {}
@@ -1101,7 +1101,7 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="rebuild_cache",
-            description="Rebuild the entire cache index (use when files change)",
+            description="Force rebuild of the entire Odoo module cache index. Use when: 1) Odoo files have changed, 2) Modules were added/removed, 3) Cache appears outdated, 4) Starting fresh analysis session. This scans all addons paths and indexes modules, models, and views.",
             inputSchema={
                 "type": "object",
                 "properties": {}
@@ -1109,7 +1109,7 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="list_modules",
-            description="List all available Odoo modules in addons paths",
+            description="List all available Odoo modules in configured addons paths. Returns module names, versions, and dependencies. Use to explore what modules are available, check module dependencies, or find specific modules to analyze further.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1122,13 +1122,13 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="find_module",
-            description="Find a module by name and get its manifest",
+            description="Find a specific module by name and retrieve its full manifest file content. Use to get detailed module information including name, version, description, dependencies, author, and module configuration. Essential for understanding module capabilities before development.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "module_name": {
                         "type": "string",
-                        "description": "Name of the module to find"
+                        "description": "Exact name of the Odoo module to find (e.g., 'sale', 'account', 'crm')"
                     }
                 },
                 "required": ["module_name"]
@@ -1136,13 +1136,13 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="get_module_summary",
-            description="Get module summary with model and view list (from index)",
+            description="Get concise summary of a module including its models and views (uses cached index). Faster alternative to detailed analysis. Use for quick overviews, checking if module contains specific models, or getting basic module structure without full parsing.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "module_name": {
                         "type": "string",
-                        "description": "Name of the module"
+                        "description": "Name of the module to summarize"
                     }
                 },
                 "required": ["module_name"]
@@ -1150,13 +1150,13 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="get_module_models",
-            description="Get all models in a module with their fields and methods",
+            description="Get complete model information from a module including all fields, methods, and inheritance. Parses Python files to extract Odoo model definitions. Use when you need to understand a module's data structure, field definitions, or available business logic methods for development or debugging.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "module_name": {
                         "type": "string",
-                        "description": "Name of the module"
+                        "description": "Name of the module to extract models from"
                     }
                 },
                 "required": ["module_name"]
@@ -1164,17 +1164,17 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="get_module_views",
-            description="Get all views in a module",
+            description="Extract all XML views from a module including forms, lists, trees, and other UI components. Use to understand module's user interface structure, analyze view hierarchies, or find specific view IDs for customization. Essential for frontend development and UI modifications.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "module_name": {
                         "type": "string",
-                        "description": "Name of the module"
+                        "description": "Name of the module to extract views from"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": f"Maximum views to return (default: {config.default_view_limit})"
+                        "description": f"Maximum number of views to return (default: {config.default_view_limit})"
                     }
                 },
                 "required": ["module_name"]
@@ -1182,17 +1182,17 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="search_models",
-            description="Search for models by name (uses fast index lookup)",
+            description="Fast search for Odoo models by name or module using cached index. Use when you know part of a model name but not the exact technical name, or when searching for all models in a specific module. Returns model technical names and locations for further investigation.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query (model name or module name)"
+                        "description": "Search term - can be partial model name (e.g., 'partner'), module name, or exact technical name"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": f"Maximum results (default: {config.default_search_limit})"
+                        "description": f"Maximum number of results to return (default: {config.default_search_limit})"
                     }
                 },
                 "required": ["query"]
@@ -1200,13 +1200,13 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="get_model_details",
-            description="Get detailed model information (uses cache when available)",
+            description="Get comprehensive model information including all fields with parameters, methods, inheritance, and technical details. Uses cache when available for performance. Essential for development tasks, understanding data relationships, field configurations, or when writing code that interacts with specific models.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "model_name": {
                         "type": "string",
-                        "description": "Technical name of the model (e.g., 'res.partner')"
+                        "description": "Technical name of the Odoo model (e.g., 'res.partner', 'sale.order', 'account.move')"
                     }
                 },
                 "required": ["model_name"]
@@ -1214,17 +1214,17 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="get_model_views",
-            description="Get all views for a specific model",
+            description="Find all XML views associated with a specific Odoo model across all modules. Use to discover how a model is presented in UI, find view IDs for inheritance, or understand the complete user interface ecosystem for a particular data model.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "model_name": {
                         "type": "string",
-                        "description": "Technical name of the model (e.g., 'res.partner')"
+                        "description": "Technical name of the model to find views for"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": f"Maximum views to return (default: {config.default_view_limit})"
+                        "description": f"Maximum number of views to return (default: {config.default_view_limit})"
                     }
                 },
                 "required": ["model_name"]
@@ -1232,52 +1232,52 @@ async def handle_list_tools() -> List[Tool]:
         ),
         Tool(
             name="explore_fields_module",
-            description="Explore Odoo fields.py core module - shows field types and their implementation",
+            description="Analyze Odoo's core fields.py module to understand available field types, their parameters, and implementation. Use when you need to know what field types are available, how to configure them, or when debugging field-related issues. Shows class hierarchy and methods for each field type.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "max_lines": {
                         "type": "integer",
-                        "description": f"Maximum preview lines (default: {config.default_preview_lines})"
+                        "description": f"Maximum preview lines to show from the file (default: {config.default_preview_lines})"
                     }
                 }
             }
         ),
         Tool(
             name="explore_models_module",
-            description="Explore Odoo models.py core module - shows base model classes and ORM methods",
+            description="Explore Odoo's core models.py module to understand base model classes, ORM methods, and Odoo framework architecture. Essential for understanding how Odoo models work internally, learning about available ORM methods, or debugging complex model-related issues.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "max_lines": {
                         "type": "integer",
-                        "description": f"Maximum preview lines (default: {config.default_preview_lines})"
+                        "description": f"Maximum preview lines to show from the file (default: {config.default_preview_lines})"
                     }
                 }
             }
         ),
         Tool(
             name="explore_api_module",
-            description="Explore Odoo api.py core module - shows decorators and API methods",
+            description="Examine Odoo's api.py module to discover available decorators, API methods, and framework utilities. Use when you need to understand Odoo's API decorators (@api.model, @api.depends, etc.) or when writing custom methods that need to follow Odoo conventions.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "max_lines": {
                         "type": "integer",
-                        "description": f"Maximum preview lines (default: {config.default_preview_lines})"
+                        "description": f"Maximum preview lines to show from the file (default: {config.default_preview_lines})"
                     }
                 }
             }
         ),
         Tool(
             name="get_file_content",
-            description="Get content of any file in Odoo installation",
+            description="Read and display the content of any file in the Odoo installation. Use to examine specific files, check configurations, view source code, or analyze file structures. Supports relative paths from Odoo root or absolute paths.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "file_path": {
                         "type": "string",
-                        "description": "Relative path from Odoo root or absolute path"
+                        "description": "Path to the file - can be relative to Odoo root (e.g., 'addons/sale/models/sale.py') or absolute path"
                     },
                     "max_lines": {
                         "type": "integer",
@@ -1294,17 +1294,17 @@ async def handle_list_tools() -> List[Tool]:
         tools.extend([
             Tool(
                 name="build_translation_index",
-                description="Build translation index from PO files for a specific language code (e.g., 'ru', 'fr', 'de'). Can optionally read ALL .po files from a custom directory.",
+                description="Build or update translation index from PO files for a specific language. Scans all i18n directories and custom directories for PO files. Use before translating terms to populate the translation database. Can process ALL .po files from a custom directory for external translations.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "language": {
                             "type": "string",
-                            "description": "Language code (e.g., 'ru', 'fr', 'de')"
+                            "description": "ISO language code (e.g., 'ru' for Russian, 'fr' for French, 'de' for German)"
                         },
                         "custom_dir": {
                             "type": "string",
-                            "description": "Optional: Custom directory path to read ALL .po files from (e.g., 'C:\\Users\\XFanis\\PycharmProjects\\modooli\\addons-md\\i18n\\ru')"
+                            "description": "Optional: Absolute path to custom directory containing PO files (e.g., 'C:\\Projects\\translations\\ru\\') - will process ALL .po files in this directory"
                         }
                     },
                     "required": ["language"]
@@ -1312,22 +1312,22 @@ async def handle_list_tools() -> List[Tool]:
             ),
             Tool(
                 name="translate_terms",
-                description="Translate a list of terms using the translation index",
+                description="Translate a list of terms using the indexed translation database. Supports exact matches and fuzzy matching for similar terms. Use when you need to translate UI strings, error messages, or any text content from one language to another using Odoo's translation system.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "terms": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "List of terms to translate"
+                            "description": "List of text terms to translate (msgid values)"
                         },
                         "language": {
                             "type": "string",
-                            "description": "Target language code (e.g., 'ru', 'fr', 'de')"
+                            "description": "Target language code (must have been indexed previously with build_translation_index)"
                         },
                         "include_similar": {
                             "type": "boolean",
-                            "description": "Include similar translations for fuzzy matching",
+                            "description": "Include fuzzy matches when exact translation not found (shows similar terms with similarity scores)",
                             "default": True
                         }
                     },
@@ -1336,35 +1336,35 @@ async def handle_list_tools() -> List[Tool]:
             ),
             Tool(
                 name="get_translation_stats",
-                description="Get translation statistics for indexed languages",
+                description="Get statistics about indexed translations including language counts and database size. Use to check which languages are available, how many translations are indexed, or to verify translation database status before attempting translations.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "language": {
                             "type": "string",
-                            "description": "Specific language code (optional, omit for all languages)"
+                            "description": "Optional: Specific language code to get stats for, or omit to get stats for all languages"
                         }
                     }
                 }
             ),
             Tool(
                 name="generate_pot_template",
-                description="Generate POT template with translations from indexed language",
+                description="Generate a PO/POT template file with translations from indexed language. Creates a ready-to-use translation template with msgid and msgstr pairs. Use when you need to create new translation files, export translations, or prepare translations for distribution.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "terms": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "List of msgid terms to include in template"
+                            "description": "List of msgid terms to include in the template"
                         },
                         "source_language": {
                             "type": "string",
-                            "description": "Source language to get translations from (e.g., 'ru')"
+                            "description": "Source language to extract translations from (e.g., 'ru' for Russian translations)"
                         },
                         "target_language": {
                             "type": "string",
-                            "description": "Target language code for the PO file (e.g., 'en')"
+                            "description": "Target language code for the generated PO file (e.g., 'en' for English)"
                         }
                     },
                     "required": ["terms", "source_language", "target_language"]
@@ -1373,7 +1373,6 @@ async def handle_list_tools() -> List[Tool]:
         ])
 
     return tools
-
 
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
