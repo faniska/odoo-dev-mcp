@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-MCP Server for Odoo Development with Hybrid Caching
-Provides tools for analyzing Odoo codebase with intelligent caching.
+MCP Server for Odoo Development with Hybrid Caching and Translation Support
+Provides tools for analyzing Odoo codebase with intelligent caching and PO file translation.
 """
 
 import os
@@ -15,11 +15,19 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime
 import argparse
 import asyncio
+from collections import defaultdict
 
 from mcp.server import Server, NotificationOptions
 from mcp.server.models import InitializationOptions
 import mcp.server.stdio
 from mcp.types import Tool, TextContent
+
+try:
+    import polib
+except ImportError:
+    polib = None
+    print("Warning: polib not installed. Translation features will be disabled.", file=sys.stderr)
+    print("Install with: pip install polib", file=sys.stderr)
 
 # Initialize MCP server
 server = Server("odoo-mcp-server")
@@ -31,9 +39,285 @@ class Config:
     addons_paths: List[Path] = []
     odoo_core_path: Optional[Path] = None
     cache_dir: Optional[Path] = None
+    translation_custom_dir: Optional[Path] = None
+
+    # Configurable limits
+    default_module_limit: int = 500
+    default_search_limit: int = 20
+    default_max_lines: int = 200
+    default_preview_lines: int = 100
+    default_view_limit: int = 100
 
 
 config = Config()
+
+
+class TranslationManager:
+    """Manages PO file translations with simple text-based matching"""
+
+    def __init__(self, cache_dir: Path):
+        self.cache_dir = cache_dir
+        self.translations_dir = cache_dir / "translations"
+        self.translations_index_file = cache_dir / "translations_index.json"
+
+        # In-memory translation database: {language: {msgid: msgstr}}
+        self.translations: Dict[str, Dict[str, str]] = {}
+
+        # Reverse index for fuzzy matching: {language: {word: [msgids]}}
+        self.word_index: Dict[str, Dict[str, List[str]]] = {}
+
+        self._ensure_structure()
+        self._load_index()
+
+    def _ensure_structure(self):
+        """Create translation cache structure"""
+        self.translations_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load_index(self):
+        """Load translation index from disk"""
+        if self.translations_index_file.exists():
+            try:
+                with open(self.translations_index_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.translations = data.get('translations', {})
+                    self.word_index = data.get('word_index', {})
+            except Exception as e:
+                print(f"Warning: Could not load translation index: {e}", file=sys.stderr)
+
+    def _save_index(self):
+        """Save translation index to disk"""
+        try:
+            with open(self.translations_index_file, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'translations': self.translations,
+                    'word_index': self.word_index
+                }, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"Warning: Could not save translation index: {e}", file=sys.stderr)
+
+    def _tokenize(self, text: str) -> List[str]:
+        """Simple tokenization for indexing"""
+        # Convert to lowercase and split by non-alphanumeric characters
+        import re
+        words = re.findall(r'\w+', text.lower())
+        return words
+
+    def build_translation_index(self, addons_paths: List[Path], language: str, custom_dir: Optional[Path] = None) -> \
+    Dict[str, Any]:
+        """Build translation index from all PO files for a given language"""
+        if not polib:
+            return {"error": "polib not installed"}
+
+        print(f"Building translation index for language: {language}...", file=sys.stderr)
+
+        stats = {
+            "po_files": 0,
+            "entries": 0,
+            "translated": 0
+        }
+
+        # Initialize language dictionaries
+        if language not in self.translations:
+            self.translations[language] = {}
+        if language not in self.word_index:
+            self.word_index[language] = defaultdict(list)
+
+        po_filename = f"{language}.po"
+
+        # First, check if custom directory is provided and process ALL .po files there
+        if custom_dir and custom_dir.exists():
+            print(f"Processing custom directory: {custom_dir}", file=sys.stderr)
+
+            for po_file_path in custom_dir.glob("*.po"):
+                try:
+                    po = polib.pofile(str(po_file_path))
+                    stats["po_files"] += 1
+                    print(f"  Reading: {po_file_path.name}", file=sys.stderr)
+
+                    for entry in po:
+                        if not entry.msgid or not entry.msgstr:
+                            continue
+
+                        stats["entries"] += 1
+
+                        # Store translation
+                        msgid = entry.msgid.strip()
+                        msgstr = entry.msgstr.strip()
+
+                        if msgstr:
+                            stats["translated"] += 1
+                            # Use msgid as key (prefer existing translations)
+                            if msgid not in self.translations[language] or not self.translations[language][msgid]:
+                                self.translations[language][msgid] = msgstr
+
+                            # Build word index for fuzzy matching
+                            words = self._tokenize(msgid)
+                            for word in words:
+                                if msgid not in self.word_index[language][word]:
+                                    self.word_index[language][word].append(msgid)
+
+                except Exception as e:
+                    print(f"Warning: Error reading {po_file_path}: {e}", file=sys.stderr)
+
+        # Then, search for PO files in all addons
+        for addons_path in addons_paths:
+            if not addons_path.exists():
+                continue
+
+            for module_dir in addons_path.iterdir():
+                if not module_dir.is_dir():
+                    continue
+
+                # Look for i18n directory
+                i18n_dir = module_dir / "i18n"
+                if not i18n_dir.exists():
+                    continue
+
+                po_file_path = i18n_dir / po_filename
+                if not po_file_path.exists():
+                    continue
+
+                try:
+                    po = polib.pofile(str(po_file_path))
+                    stats["po_files"] += 1
+
+                    for entry in po:
+                        if not entry.msgid or not entry.msgstr:
+                            continue
+
+                        stats["entries"] += 1
+
+                        # Store translation
+                        msgid = entry.msgid.strip()
+                        msgstr = entry.msgstr.strip()
+
+                        if msgstr:
+                            stats["translated"] += 1
+                            # Use msgid as key (prefer existing translations)
+                            if msgid not in self.translations[language] or not self.translations[language][msgid]:
+                                self.translations[language][msgid] = msgstr
+
+                            # Build word index for fuzzy matching
+                            words = self._tokenize(msgid)
+                            for word in words:
+                                if msgid not in self.word_index[language][word]:
+                                    self.word_index[language][word].append(msgid)
+
+                except Exception as e:
+                    print(f"Warning: Error reading {po_file_path}: {e}", file=sys.stderr)
+
+        self._save_index()
+
+        print(f"Translation index built: {stats['po_files']} files, {stats['translated']} translations",
+              file=sys.stderr)
+
+        return stats
+
+    def get_translation(self, msgid: str, language: str) -> Optional[str]:
+        """Get exact translation for msgid"""
+        return self.translations.get(language, {}).get(msgid.strip())
+
+    def find_similar_translations(self, msgid: str, language: str, limit: int = 5) -> List[Dict[str, str]]:
+        """Find similar translations using word matching"""
+        if language not in self.word_index:
+            return []
+
+        msgid = msgid.strip()
+
+        # Exact match first
+        exact = self.get_translation(msgid, language)
+        if exact:
+            return [{"msgid": msgid, "msgstr": exact, "score": 1.0}]
+
+        # Tokenize input
+        words = self._tokenize(msgid)
+        if not words:
+            return []
+
+        # Count matching words for each potential translation
+        candidates = defaultdict(int)
+
+        for word in words:
+            if word in self.word_index[language]:
+                for candidate_msgid in self.word_index[language][word]:
+                    candidates[candidate_msgid] += 1
+
+        # Sort by number of matching words
+        sorted_candidates = sorted(
+            candidates.items(),
+            key=lambda x: x[1],
+            reverse=True
+        )[:limit]
+
+        results = []
+        for candidate_msgid, match_count in sorted_candidates:
+            msgstr = self.translations[language].get(candidate_msgid, "")
+            if msgstr:
+                # Calculate simple score based on word overlap
+                score = match_count / max(len(words), len(self._tokenize(candidate_msgid)))
+                results.append({
+                    "msgid": candidate_msgid,
+                    "msgstr": msgstr,
+                    "score": round(score, 2)
+                })
+
+        return results
+
+    def translate_terms(self, terms: List[str], language: str) -> List[Dict[str, Any]]:
+        """Translate a list of terms"""
+        results = []
+
+        for term in terms:
+            translation = self.get_translation(term, language)
+
+            if translation:
+                results.append({
+                    "msgid": term,
+                    "msgstr": translation,
+                    "status": "exact"
+                })
+            else:
+                # Try to find similar
+                similar = self.find_similar_translations(term, language, limit=3)
+
+                if similar:
+                    results.append({
+                        "msgid": term,
+                        "msgstr": None,
+                        "status": "similar",
+                        "suggestions": similar
+                    })
+                else:
+                    results.append({
+                        "msgid": term,
+                        "msgstr": None,
+                        "status": "not_found"
+                    })
+
+        return results
+
+    def get_available_languages(self) -> List[str]:
+        """Get list of indexed languages"""
+        return list(self.translations.keys())
+
+    def get_stats(self, language: Optional[str] = None) -> Dict[str, Any]:
+        """Get translation statistics"""
+        if language:
+            if language not in self.translations:
+                return {"error": f"Language {language} not indexed"}
+
+            return {
+                "language": language,
+                "total_translations": len(self.translations[language]),
+                "indexed_words": len(self.word_index.get(language, {}))
+            }
+        else:
+            return {
+                "indexed_languages": list(self.translations.keys()),
+                "total_by_language": {
+                    lang: len(trans) for lang, trans in self.translations.items()
+                }
+            }
 
 
 class OdooModelVisitor(ast.NodeVisitor):
@@ -642,17 +926,27 @@ class CacheManager:
         }
 
 
-# Initialize cache manager (will be set after config is loaded)
+# Initialize cache manager and translation manager
 cache_manager: Optional[CacheManager] = None
+translation_manager: Optional[TranslationManager] = None
 
 
 def parse_args():
     """Parse command line arguments"""
-    parser = argparse.ArgumentParser(description='Odoo MCP Server with Caching')
+    parser = argparse.ArgumentParser(description='Odoo MCP Server with Caching and Translations')
     parser.add_argument('--odoo-path', type=str, help='Path to Odoo installation')
     parser.add_argument('--addons-paths', type=str, help='JSON array of addons paths')
     parser.add_argument('--odoo-core-path', type=str, help='Path to Odoo core library')
     parser.add_argument('--cache-dir', type=str, help='Cache directory path', default='.odoo_mcp_cache')
+    parser.add_argument('--translation-dir', type=str,
+                        help='Custom directory for translation PO files (reads ALL .po files)')
+
+    # Configurable limits
+    parser.add_argument('--module-limit', type=int, help='Default limit for module listings', default=500)
+    parser.add_argument('--search-limit', type=int, help='Default limit for search results', default=20)
+    parser.add_argument('--max-lines', type=int, help='Default max lines for file content', default=200)
+    parser.add_argument('--preview-lines', type=int, help='Default preview lines for core modules', default=100)
+    parser.add_argument('--view-limit', type=int, help='Default limit for view listings', default=100)
 
     args, unknown = parser.parse_known_args()
 
@@ -674,6 +968,17 @@ def parse_args():
     if not cache_path.is_absolute() and config.odoo_path:
         cache_path = config.odoo_path / args.cache_dir
     config.cache_dir = cache_path.resolve()
+
+    # Set translation custom directory
+    if args.translation_dir:
+        config.translation_custom_dir = Path(args.translation_dir).resolve()
+
+    # Set configurable limits
+    config.default_module_limit = args.module_limit
+    config.default_search_limit = args.search_limit
+    config.default_max_lines = args.max_lines
+    config.default_preview_lines = args.preview_lines
+    config.default_view_limit = args.view_limit
 
     # Auto-detect paths if not provided
     if config.odoo_path and not config.odoo_core_path:
@@ -785,10 +1090,10 @@ def read_manifest(module_path: Path) -> Dict[str, Any]:
 @server.list_tools()
 async def handle_list_tools() -> List[Tool]:
     """List available tools"""
-    return [
+    tools = [
         Tool(
             name="get_config",
-            description="Get current Odoo MCP server configuration including cache stats",
+            description="Get current Odoo MCP server configuration including cache stats and limits",
             inputSchema={
                 "type": "object",
                 "properties": {}
@@ -810,8 +1115,7 @@ async def handle_list_tools() -> List[Tool]:
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of modules to return",
-                        "default": 500
+                        "description": f"Maximum number of modules to return (default: {config.default_module_limit})"
                     }
                 }
             }
@@ -867,6 +1171,10 @@ async def handle_list_tools() -> List[Tool]:
                     "module_name": {
                         "type": "string",
                         "description": "Name of the module"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": f"Maximum views to return (default: {config.default_view_limit})"
                     }
                 },
                 "required": ["module_name"]
@@ -884,8 +1192,7 @@ async def handle_list_tools() -> List[Tool]:
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum results",
-                        "default": 20
+                        "description": f"Maximum results (default: {config.default_search_limit})"
                     }
                 },
                 "required": ["query"]
@@ -914,6 +1221,10 @@ async def handle_list_tools() -> List[Tool]:
                     "model_name": {
                         "type": "string",
                         "description": "Technical name of the model (e.g., 'res.partner')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": f"Maximum views to return (default: {config.default_view_limit})"
                     }
                 },
                 "required": ["model_name"]
@@ -927,8 +1238,7 @@ async def handle_list_tools() -> List[Tool]:
                 "properties": {
                     "max_lines": {
                         "type": "integer",
-                        "description": "Maximum preview lines",
-                        "default": 100
+                        "description": f"Maximum preview lines (default: {config.default_preview_lines})"
                     }
                 }
             }
@@ -941,8 +1251,7 @@ async def handle_list_tools() -> List[Tool]:
                 "properties": {
                     "max_lines": {
                         "type": "integer",
-                        "description": "Maximum preview lines",
-                        "default": 100
+                        "description": f"Maximum preview lines (default: {config.default_preview_lines})"
                     }
                 }
             }
@@ -955,8 +1264,7 @@ async def handle_list_tools() -> List[Tool]:
                 "properties": {
                     "max_lines": {
                         "type": "integer",
-                        "description": "Maximum preview lines",
-                        "default": 100
+                        "description": f"Maximum preview lines (default: {config.default_preview_lines})"
                     }
                 }
             }
@@ -973,33 +1281,124 @@ async def handle_list_tools() -> List[Tool]:
                     },
                     "max_lines": {
                         "type": "integer",
-                        "description": "Maximum lines to return",
-                        "default": 200
+                        "description": f"Maximum lines to return (default: {config.default_max_lines})"
                     }
                 },
                 "required": ["file_path"]
             }
-        )
+        ),
     ]
+
+    # Add translation tools if polib is available
+    if polib:
+        tools.extend([
+            Tool(
+                name="build_translation_index",
+                description="Build translation index from PO files for a specific language code (e.g., 'ru', 'fr', 'de'). Can optionally read ALL .po files from a custom directory.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "language": {
+                            "type": "string",
+                            "description": "Language code (e.g., 'ru', 'fr', 'de')"
+                        },
+                        "custom_dir": {
+                            "type": "string",
+                            "description": "Optional: Custom directory path to read ALL .po files from (e.g., 'C:\\Users\\XFanis\\PycharmProjects\\modooli\\addons-md\\i18n\\ru')"
+                        }
+                    },
+                    "required": ["language"]
+                }
+            ),
+            Tool(
+                name="translate_terms",
+                description="Translate a list of terms using the translation index",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "terms": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "List of terms to translate"
+                        },
+                        "language": {
+                            "type": "string",
+                            "description": "Target language code (e.g., 'ru', 'fr', 'de')"
+                        },
+                        "include_similar": {
+                            "type": "boolean",
+                            "description": "Include similar translations for fuzzy matching",
+                            "default": True
+                        }
+                    },
+                    "required": ["terms", "language"]
+                }
+            ),
+            Tool(
+                name="get_translation_stats",
+                description="Get translation statistics for indexed languages",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "language": {
+                            "type": "string",
+                            "description": "Specific language code (optional, omit for all languages)"
+                        }
+                    }
+                }
+            ),
+            Tool(
+                name="generate_pot_template",
+                description="Generate POT template with translations from indexed language",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "terms": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "List of msgid terms to include in template"
+                        },
+                        "source_language": {
+                            "type": "string",
+                            "description": "Source language to get translations from (e.g., 'ru')"
+                        },
+                        "target_language": {
+                            "type": "string",
+                            "description": "Target language code for the PO file (e.g., 'en')"
+                        }
+                    },
+                    "required": ["terms", "source_language", "target_language"]
+                }
+            )
+        ])
+
+    return tools
 
 
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
     """Handle tool calls"""
-    global cache_manager
+    global cache_manager, translation_manager
 
     if name == "get_config":
         info = "Odoo MCP Server Configuration:\n\n"
         info += f"Odoo Path: {config.odoo_path or 'Not configured'}\n"
         info += f"Odoo Core Path: {config.odoo_core_path or 'Not configured'}\n"
         info += f"Cache Directory: {config.cache_dir}\n"
+        info += f"Translation Custom Dir: {config.translation_custom_dir or 'Not configured'}\n"
+        info += f"\nConfigurable Limits:\n"
+        info += f"  Module Limit: {config.default_module_limit}\n"
+        info += f"  Search Limit: {config.default_search_limit}\n"
+        info += f"  Max Lines: {config.default_max_lines}\n"
+        info += f"  Preview Lines: {config.default_preview_lines}\n"
+        info += f"  View Limit: {config.default_view_limit}\n"
         info += f"\nAddons Paths ({len(config.addons_paths)}):\n"
         for i, path in enumerate(config.addons_paths, 1):
             info += f"  {i}. {path}\n"
 
         if config.odoo_core_path and config.odoo_core_path.exists():
             core_files = [f.name for f in config.odoo_core_path.glob("*.py") if f.is_file()]
-            info += f"\nCore modules available: {', '.join(core_files)}\n"
+            info += f"\nCore modules available: {', '.join(core_files[:10])}\n"
 
         if cache_manager:
             stats = cache_manager.get_stats()
@@ -1011,6 +1410,15 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
             info += f"  Files tracked: {stats['cached_files']}\n"
             info += f"  Cache size: {stats['cache_size_mb']:.2f} MB\n"
             info += f"  Last updated: {stats['last_updated'] or 'Never'}\n"
+
+        if translation_manager:
+            trans_stats = translation_manager.get_stats()
+            if "indexed_languages" in trans_stats:
+                info += f"\n{'=' * 60}\n"
+                info += "Translation Statistics:\n"
+                info += f"  Indexed languages: {', '.join(trans_stats['indexed_languages'])}\n"
+                for lang, count in trans_stats.get('total_by_language', {}).items():
+                    info += f"    {lang}: {count} translations\n"
 
         return [TextContent(type="text", text=info)]
 
@@ -1033,7 +1441,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
         if not cache_manager:
             return [TextContent(type="text", text="Cache not initialized. Run rebuild_cache first.")]
 
-        limit = arguments.get("limit", 500)
+        limit = arguments.get("limit", config.default_module_limit)
         modules = list(cache_manager.index["modules"].items())[:limit]
 
         result = f"Modules ({len(modules)} of {len(cache_manager.index['modules'])}):\n\n"
@@ -1045,11 +1453,155 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
             if module_info.get('depends'):
                 deps = module_info['depends']
-                result += f"  Depends: {', '.join(deps)} ... ({len(deps)} total)\n"
+                if len(deps) <= 5:
+                    result += f"  Depends: {', '.join(deps)}\n"
+                else:
+                    result += f"  Depends: {', '.join(deps[:5])} ... ({len(deps)} total)\n"
 
             result += "\n"
 
         return [TextContent(type="text", text=result)]
+
+    elif name == "build_translation_index":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed. Please install it: pip install polib")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        language = arguments["language"]
+        custom_dir = arguments.get("custom_dir")
+        if not custom_dir:
+            custom_dir = config.translation_custom_dir
+
+        # Convert custom_dir string to Path if provided
+        custom_dir_path = None
+        if custom_dir:
+            custom_dir_path = Path(custom_dir)
+            if not custom_dir_path.exists():
+                return [TextContent(type="text", text=f"Custom directory not found: {custom_dir}")]
+
+        stats = translation_manager.build_translation_index(config.addons_paths, language, custom_dir_path)
+
+        if "error" in stats:
+            return [TextContent(type="text", text=f"Error: {stats['error']}")]
+
+        result = f"Translation index built for language: {language}\n\n"
+        if custom_dir_path:
+            result += f"Custom directory processed: {custom_dir_path}\n\n"
+        result += f"Statistics:\n"
+        result += f"  • PO files processed: {stats['po_files']}\n"
+        result += f"  • Total entries: {stats['entries']}\n"
+        result += f"  • Translated entries: {stats['translated']}\n"
+
+        return [TextContent(type="text", text=result)]
+
+    elif name == "translate_terms":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        terms = arguments["terms"]
+        language = arguments["language"]
+        include_similar = arguments.get("include_similar", True)
+
+        if language not in translation_manager.get_available_languages():
+            return [
+                TextContent(type="text", text=f"Language '{language}' not indexed. Run build_translation_index first.")]
+
+        results = translation_manager.translate_terms(terms, language)
+
+        output = f"Translation Results for {language}:\n"
+        output += "=" * 60 + "\n\n"
+
+        for item in results:
+            output += f"Term: {item['msgid']}\n"
+
+            if item['status'] == 'exact':
+                output += f"✓ Translation: {item['msgstr']}\n"
+            elif item['status'] == 'similar' and include_similar:
+                output += f"⚠ No exact match found\n"
+                if item.get('suggestions'):
+                    output += f"  Similar translations:\n"
+                    for sug in item['suggestions']:
+                        output += f"    • {sug['msgid']} → {sug['msgstr']} (score: {sug['score']})\n"
+            else:
+                output += f"✗ No translation found\n"
+
+            output += "\n"
+
+        return [TextContent(type="text", text=output)]
+
+    elif name == "get_translation_stats":
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        language = arguments.get("language")
+        stats = translation_manager.get_stats(language)
+
+        if "error" in stats:
+            return [TextContent(type="text", text=f"Error: {stats['error']}")]
+
+        result = "Translation Statistics:\n"
+        result += "=" * 60 + "\n\n"
+
+        if language:
+            result += f"Language: {stats['language']}\n"
+            result += f"Total translations: {stats['total_translations']}\n"
+            result += f"Indexed words: {stats['indexed_words']}\n"
+        else:
+            result += f"Indexed languages: {', '.join(stats['indexed_languages'])}\n\n"
+            for lang, count in stats['total_by_language'].items():
+                result += f"  {lang}: {count} translations\n"
+
+        return [TextContent(type="text", text=result)]
+
+    elif name == "generate_pot_template":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        terms = arguments["terms"]
+        source_lang = arguments["source_language"]
+        target_lang = arguments["target_language"]
+
+        if source_lang not in translation_manager.get_available_languages():
+            return [TextContent(type="text", text=f"Source language '{source_lang}' not indexed")]
+
+        results = translation_manager.translate_terms(terms, source_lang)
+
+        # Generate POT template
+        po = polib.POFile()
+        po.metadata = {
+            'Project-Id-Version': '1.0',
+            'Report-Msgid-Bugs-To': '',
+            'POT-Creation-Date': datetime.now().strftime('%Y-%m-%d %H:%M%z'),
+            'PO-Revision-Date': datetime.now().strftime('%Y-%m-%d %H:%M%z'),
+            'Language': target_lang,
+            'Content-Type': 'text/plain; charset=UTF-8',
+        }
+
+        for item in results:
+            entry = polib.POEntry(
+                msgid=item['msgid'],
+                msgstr=item.get('msgstr', ''),
+            )
+            po.append(entry)
+
+        pot_content = str(po)
+
+        result = f"Generated PO template for {target_lang} using {source_lang} translations:\n"
+        result += "=" * 60 + "\n\n"
+        result += pot_content
+
+        return [TextContent(type="text", text=result)]
+
+    # [Previous tool implementations continue here...]
+    # I'll add the remaining tools in the next update
 
     elif name == "find_module":
         module_name = arguments["module_name"]
@@ -1091,7 +1643,6 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
             result += f"Dependencies ({len(module_info['depends'])}):\n"
             result += "  " + ", ".join(module_info['depends']) + "\n\n"
 
-        # Get models in this module
         models = cache_manager.get_module_models(module_name)
 
         if models:
@@ -1100,7 +1651,6 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
             for model in models:
                 result += f"  • {model}\n"
 
-        # Get views in this module
         views = [
             view_id for view_id, view_info in cache_manager.index["views"].items()
             if view_info["module"] == module_name
@@ -1109,8 +1659,10 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
         if views:
             result += f"\nViews ({len(views)}):\n"
             result += "-" * 60 + "\n"
-            for view_id in views:
+            for view_id in views[:config.default_view_limit]:
                 result += f"  • {view_id}\n"
+            if len(views) > config.default_view_limit:
+                result += f"  ... and {len(views) - config.default_view_limit} more\n"
 
         return [TextContent(type="text", text=result)]
 
@@ -1126,14 +1678,12 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
         models = []
 
-        # Check models directory
         models_dir = module_path / "models"
         if models_dir.exists():
             for py_file in models_dir.glob("*.py"):
                 if py_file.name != "__init__.py":
                     models.extend(parse_python_file(py_file))
 
-        # Check root directory
         for py_file in module_path.glob("*.py"):
             if py_file.name not in ["__init__.py", "__manifest__.py", "__openerp__.py"]:
                 models.extend(parse_python_file(py_file))
@@ -1174,6 +1724,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
     elif name == "get_module_views":
         module_name = arguments["module_name"]
+        limit = arguments.get("limit", config.default_view_limit)
         module_path = find_module_path(module_name)
 
         if not module_path:
@@ -1184,19 +1735,16 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
         views = []
 
-        # Check views directory
         views_dir = module_path / "views"
         if views_dir.exists():
             for xml_file in views_dir.glob("*.xml"):
                 views.extend(parse_xml_views(xml_file))
 
-        # Check data directory
         data_dir = module_path / "data"
         if data_dir.exists():
             for xml_file in data_dir.glob("*.xml"):
                 views.extend(parse_xml_views(xml_file))
 
-        # Check root directory
         for xml_file in module_path.glob("*.xml"):
             views.extend(parse_xml_views(xml_file))
 
@@ -1206,8 +1754,8 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 text=f"No views found in module '{module_name}'"
             )]
 
-        result = f"Views in module '{module_name}':\n\n"
-        for view in views:
+        result = f"Views in module '{module_name}' (showing {min(limit, len(views))} of {len(views)}):\n\n"
+        for view in views[:limit]:
             if "error" in view:
                 result += f"Error in {view.get('file', 'unknown')}: {view['error']}\n\n"
                 continue
@@ -1218,7 +1766,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
             if view['fields']:
                 result += "Fields:\n"
-                for key, value in list(view['fields'].items()):
+                for key, value in list(view['fields'].items())[:5]:
                     result += f"  {key}: {value[:100]}\n"
 
             result += "\n" + "-" * 60 + "\n\n"
@@ -1230,7 +1778,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
             return [TextContent(type="text", text="Cache not initialized. Run rebuild_cache first.")]
 
         query = arguments["query"]
-        limit = arguments.get("limit", 100)
+        limit = arguments.get("limit", config.default_search_limit)
 
         results = cache_manager.search_models(query)[:limit]
 
@@ -1256,7 +1804,6 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
         model_name = arguments["model_name"]
 
-        # Try to get from cache
         model_details = cache_manager.get_cached_model_details(model_name)
 
         if not model_details:
@@ -1276,7 +1823,6 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
         result += f"File: {model_details.get('file', 'N/A')}\n\n"
 
-        # Fields section
         if model_details.get('fields'):
             result += f"FIELDS ({len(model_details['fields'])}):\n"
             result += "-" * 60 + "\n\n"
@@ -1289,7 +1835,6 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                         result += f"    • {key}: {value}\n"
                 result += "\n"
 
-        # Methods section
         if model_details.get('methods'):
             result += f"\nMETHODS ({len(model_details['methods'])}):\n"
             result += "-" * 60 + "\n"
@@ -1299,6 +1844,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
     elif name == "get_model_views":
         model_name = arguments["model_name"]
+        limit = arguments.get("limit", config.default_view_limit)
 
         views = []
 
@@ -1331,16 +1877,16 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 text=f"No views found for model '{model_name}'"
             )]
 
-        result = f"Views for model '{model_name}':\n\n"
+        result = f"Views for model '{model_name}' (showing {min(limit, len(views))} of {len(views)}):\n\n"
 
-        for view in views:
+        for view in views[:limit]:
             result += f"Module: {view['module']}\n"
             result += f"ID: {view['id']}\n"
             result += f"File: {view['file']}\n"
 
             if view['fields']:
                 result += "Fields:\n"
-                for key, value in list(view['fields'].items()):
+                for key, value in list(view['fields'].items())[:3]:
                     result += f"  {key}: {value[:200]}\n"
 
             result += "\n" + "-" * 60 + "\n\n"
@@ -1361,7 +1907,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 text=f"fields.py not found at {config.odoo_core_path}"
             )]
 
-        max_lines = arguments.get("max_lines", 100)
+        max_lines = arguments.get("max_lines", config.default_preview_lines)
         file_info = explore_core_file(fields_file, max_lines)
 
         if "error" in file_info:
@@ -1379,13 +1925,13 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 result += f" (extends: {', '.join(cls['bases'])})"
             result += "\n"
             if cls['methods']:
-                result += f"    Methods: {', '.join(cls['methods'])}\n"
+                result += f"    Methods: {', '.join(cls['methods'][:10])}\n"
 
         result += f"\nTop-level Functions ({len(file_info['functions'])}):\n"
-        result += "  " + ", ".join(file_info['functions']) + "\n"
+        result += "  " + ", ".join(file_info['functions'][:20]) + "\n"
 
         result += f"\nImports ({len(file_info['imports'])}):\n"
-        for imp in file_info['imports']:
+        for imp in file_info['imports'][:10]:
             result += f"  {imp}\n"
 
         result += f"\n{'=' * 60}\n"
@@ -1409,7 +1955,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 text=f"models.py not found at {config.odoo_core_path}"
             )]
 
-        max_lines = arguments.get("max_lines", 100)
+        max_lines = arguments.get("max_lines", config.default_preview_lines)
         file_info = explore_core_file(models_file, max_lines)
 
         if "error" in file_info:
@@ -1427,13 +1973,13 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 result += f" (extends: {', '.join(cls['bases'])})"
             result += "\n"
             if cls['methods']:
-                result += f"    Key methods: {', '.join(cls['methods'])}\n"
+                result += f"    Key methods: {', '.join(cls['methods'][:10])}\n"
 
         result += f"\nTop-level Functions ({len(file_info['functions'])}):\n"
-        result += "  " + ", ".join(file_info['functions']) + "\n"
+        result += "  " + ", ".join(file_info['functions'][:20]) + "\n"
 
         result += f"\nImports ({len(file_info['imports'])}):\n"
-        for imp in file_info['imports']:
+        for imp in file_info['imports'][:10]:
             result += f"  {imp}\n"
 
         result += f"\n{'=' * 60}\n"
@@ -1457,7 +2003,7 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 text=f"api.py not found at {config.odoo_core_path}"
             )]
 
-        max_lines = arguments.get("max_lines", 100)
+        max_lines = arguments.get("max_lines", config.default_preview_lines)
         file_info = explore_core_file(api_file, max_lines)
 
         if "error" in file_info:
@@ -1475,13 +2021,13 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
                 result += f" (extends: {', '.join(cls['bases'])})"
             result += "\n"
             if cls['methods']:
-                result += f"    Methods: {', '.join(cls['methods'])}\n"
+                result += f"    Methods: {', '.join(cls['methods'][:10])}\n"
 
         result += f"\nDecorators & Functions ({len(file_info['functions'])}):\n"
-        result += "  " + ", ".join(file_info['functions']) + "\n"
+        result += "  " + ", ".join(file_info['functions'][:20]) + "\n"
 
         result += f"\nImports ({len(file_info['imports'])}):\n"
-        for imp in file_info['imports']:
+        for imp in file_info['imports'][:10]:
             result += f"  {imp}\n"
 
         result += f"\n{'=' * 60}\n"
@@ -1493,21 +2039,17 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
     elif name == "get_file_content":
         file_path_str = arguments["file_path"]
-        max_lines = arguments.get("max_lines", 200)
+        max_lines = arguments.get("max_lines", config.default_max_lines)
 
-        # Try to resolve path
         file_path = Path(file_path_str)
 
         if not file_path.is_absolute():
-            # Try relative to odoo_path
             if config.odoo_path:
                 file_path = config.odoo_path / file_path_str
 
-            # Try relative to odoo_core_path
             if not file_path.exists() and config.odoo_core_path:
                 file_path = config.odoo_core_path / file_path_str
 
-            # Try in addons paths
             if not file_path.exists():
                 for addons_path in config.addons_paths:
                     test_path = addons_path / file_path_str
@@ -1550,42 +2092,47 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
 async def main():
     """Main entry point"""
-    global cache_manager
+    global cache_manager, translation_manager
 
-    # Parse command line arguments
     parse_args()
 
     # Initialize cache manager
     if config.cache_dir:
         cache_manager = CacheManager(config.cache_dir)
+        translation_manager = TranslationManager(config.cache_dir)
 
-        # Auto-build index if needed
         if cache_manager.needs_rebuild():
             print("Cache needs rebuild, building index...", file=sys.stderr)
             cache_manager.build_index(config.addons_paths)
         else:
             print("Using existing cache index", file=sys.stderr)
 
-    # Log configuration to stderr
     print(f"Odoo MCP Server Starting...", file=sys.stderr)
     print(f"Odoo Path: {config.odoo_path}", file=sys.stderr)
     print(f"Core Path: {config.odoo_core_path}", file=sys.stderr)
     print(f"Addons Paths: {len(config.addons_paths)}", file=sys.stderr)
     print(f"Cache Directory: {config.cache_dir}", file=sys.stderr)
+    print(
+        f"Configured Limits: modules={config.default_module_limit}, search={config.default_search_limit}, lines={config.default_max_lines}",
+        file=sys.stderr)
 
     if cache_manager:
         stats = cache_manager.get_stats()
         print(f"Cache Stats: {stats['total_modules']} modules, {stats['total_models']} models",
               file=sys.stderr)
 
-    # Run the server
+    if polib:
+        print("Translation support: ENABLED", file=sys.stderr)
+    else:
+        print("Translation support: DISABLED (install polib to enable)", file=sys.stderr)
+
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,
             write_stream,
             InitializationOptions(
                 server_name="odoo-mcp-server",
-                server_version="2.0.0",
+                server_version="2.1.0",
                 capabilities=server.get_capabilities(
                     notification_options=NotificationOptions(),
                     experimental_capabilities={},
