@@ -4,23 +4,25 @@ MCP Server for Odoo Development with Hybrid Caching and Translation Support
 Provides tools for analyzing Odoo codebase with intelligent caching and PO file translation.
 """
 
+import argparse
+import ast
+import asyncio
+import hashlib
+import json
 import os
 import sys
-import json
-import ast
 import xml.etree.ElementTree as ET
-import hashlib
+from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-from datetime import datetime
-import argparse
-import asyncio
-from collections import defaultdict
 
+import mcp.server.stdio
 from mcp.server import Server, NotificationOptions
 from mcp.server.models import InitializationOptions
-import mcp.server.stdio
 from mcp.types import Tool, TextContent
+
+from OdooModelVisitor import OdooModelVisitor
+from ChromaTranslationManager import ChromaTranslationManager as TranslationManager
 
 try:
     import polib
@@ -50,364 +52,6 @@ class Config:
 
 
 config = Config()
-
-
-class TranslationManager:
-    """Manages PO file translations with simple text-based matching"""
-
-    def __init__(self, cache_dir: Path):
-        self.cache_dir = cache_dir
-        self.translations_dir = cache_dir / "translations"
-        self.translations_index_file = cache_dir / "translations_index.json"
-
-        # In-memory translation database: {language: {msgid: msgstr}}
-        self.translations: Dict[str, Dict[str, str]] = {}
-
-        # Reverse index for fuzzy matching: {language: {word: [msgids]}}
-        self.word_index: Dict[str, Dict[str, List[str]]] = {}
-
-        self._ensure_structure()
-        self._load_index()
-
-    def _ensure_structure(self):
-        """Create translation cache structure"""
-        self.translations_dir.mkdir(parents=True, exist_ok=True)
-
-    def _load_index(self):
-        """Load translation index from disk"""
-        if self.translations_index_file.exists():
-            try:
-                with open(self.translations_index_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self.translations = data.get('translations', {})
-                    self.word_index = data.get('word_index', {})
-            except Exception as e:
-                print(f"Warning: Could not load translation index: {e}", file=sys.stderr)
-
-    def _save_index(self):
-        """Save translation index to disk"""
-        try:
-            with open(self.translations_index_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'translations': self.translations,
-                    'word_index': self.word_index
-                }, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"Warning: Could not save translation index: {e}", file=sys.stderr)
-
-    def _tokenize(self, text: str) -> List[str]:
-        """Simple tokenization for indexing"""
-        # Convert to lowercase and split by non-alphanumeric characters
-        import re
-        words = re.findall(r'\w+', text.lower())
-        return words
-
-    def build_translation_index(self, addons_paths: List[Path], language: str, custom_dir: Optional[Path] = None) -> \
-    Dict[str, Any]:
-        """Build translation index from all PO files for a given language"""
-        if not polib:
-            return {"error": "polib not installed"}
-
-        print(f"Building translation index for language: {language}...", file=sys.stderr)
-
-        stats = {
-            "po_files": 0,
-            "entries": 0,
-            "translated": 0
-        }
-
-        # Initialize language dictionaries
-        if language not in self.translations:
-            self.translations[language] = {}
-        if language not in self.word_index:
-            self.word_index[language] = defaultdict(list)
-
-        po_filename = f"{language}.po"
-
-        # First, check if custom directory is provided and process ALL .po files there
-        if custom_dir and custom_dir.exists():
-            print(f"Processing custom directory: {custom_dir}", file=sys.stderr)
-
-            for po_file_path in custom_dir.glob("*.po"):
-                try:
-                    po = polib.pofile(str(po_file_path))
-                    stats["po_files"] += 1
-                    print(f"  Reading: {po_file_path.name}", file=sys.stderr)
-
-                    for entry in po:
-                        if not entry.msgid or not entry.msgstr:
-                            continue
-
-                        stats["entries"] += 1
-
-                        # Store translation
-                        msgid = entry.msgid.strip()
-                        msgstr = entry.msgstr.strip()
-
-                        if msgstr:
-                            stats["translated"] += 1
-                            # Use msgid as key (prefer existing translations)
-                            if msgid not in self.translations[language] or not self.translations[language][msgid]:
-                                self.translations[language][msgid] = msgstr
-
-                            # Build word index for fuzzy matching
-                            words = self._tokenize(msgid)
-                            for word in words:
-                                if msgid not in self.word_index[language][word]:
-                                    self.word_index[language][word].append(msgid)
-
-                except Exception as e:
-                    print(f"Warning: Error reading {po_file_path}: {e}", file=sys.stderr)
-
-        # Then, search for PO files in all addons
-        for addons_path in addons_paths:
-            if not addons_path.exists():
-                continue
-
-            for module_dir in addons_path.iterdir():
-                if not module_dir.is_dir():
-                    continue
-
-                # Look for i18n directory
-                i18n_dir = module_dir / "i18n"
-                if not i18n_dir.exists():
-                    continue
-
-                po_file_path = i18n_dir / po_filename
-                if not po_file_path.exists():
-                    continue
-
-                try:
-                    po = polib.pofile(str(po_file_path))
-                    stats["po_files"] += 1
-
-                    for entry in po:
-                        if not entry.msgid or not entry.msgstr:
-                            continue
-
-                        stats["entries"] += 1
-
-                        # Store translation
-                        msgid = entry.msgid.strip()
-                        msgstr = entry.msgstr.strip()
-
-                        if msgstr:
-                            stats["translated"] += 1
-                            # Use msgid as key (prefer existing translations)
-                            if msgid not in self.translations[language] or not self.translations[language][msgid]:
-                                self.translations[language][msgid] = msgstr
-
-                            # Build word index for fuzzy matching
-                            words = self._tokenize(msgid)
-                            for word in words:
-                                if msgid not in self.word_index[language][word]:
-                                    self.word_index[language][word].append(msgid)
-
-                except Exception as e:
-                    print(f"Warning: Error reading {po_file_path}: {e}", file=sys.stderr)
-
-        self._save_index()
-
-        print(f"Translation index built: {stats['po_files']} files, {stats['translated']} translations",
-              file=sys.stderr)
-
-        return stats
-
-    def get_translation(self, msgid: str, language: str) -> Optional[str]:
-        """Get exact translation for msgid"""
-        return self.translations.get(language, {}).get(msgid.strip())
-
-    def find_similar_translations(self, msgid: str, language: str, limit: int = 5) -> List[Dict[str, str]]:
-        """Find similar translations using word matching"""
-        if language not in self.word_index:
-            return []
-
-        msgid = msgid.strip()
-
-        # Exact match first
-        exact = self.get_translation(msgid, language)
-        if exact:
-            return [{"msgid": msgid, "msgstr": exact, "score": 1.0}]
-
-        # Tokenize input
-        words = self._tokenize(msgid)
-        if not words:
-            return []
-
-        # Count matching words for each potential translation
-        candidates = defaultdict(int)
-
-        for word in words:
-            if word in self.word_index[language]:
-                for candidate_msgid in self.word_index[language][word]:
-                    candidates[candidate_msgid] += 1
-
-        # Sort by number of matching words
-        sorted_candidates = sorted(
-            candidates.items(),
-            key=lambda x: x[1],
-            reverse=True
-        )[:limit]
-
-        results = []
-        for candidate_msgid, match_count in sorted_candidates:
-            msgstr = self.translations[language].get(candidate_msgid, "")
-            if msgstr:
-                # Calculate simple score based on word overlap
-                score = match_count / max(len(words), len(self._tokenize(candidate_msgid)))
-                results.append({
-                    "msgid": candidate_msgid,
-                    "msgstr": msgstr,
-                    "score": round(score, 2)
-                })
-
-        return results
-
-    def translate_terms(self, terms: List[str], language: str) -> List[Dict[str, Any]]:
-        """Translate a list of terms"""
-        results = []
-
-        for term in terms:
-            translation = self.get_translation(term, language)
-
-            if translation:
-                results.append({
-                    "msgid": term,
-                    "msgstr": translation,
-                    "status": "exact"
-                })
-            else:
-                # Try to find similar
-                similar = self.find_similar_translations(term, language, limit=3)
-
-                if similar:
-                    results.append({
-                        "msgid": term,
-                        "msgstr": None,
-                        "status": "similar",
-                        "suggestions": similar
-                    })
-                else:
-                    results.append({
-                        "msgid": term,
-                        "msgstr": None,
-                        "status": "not_found"
-                    })
-
-        return results
-
-    def get_available_languages(self) -> List[str]:
-        """Get list of indexed languages"""
-        return list(self.translations.keys())
-
-    def get_stats(self, language: Optional[str] = None) -> Dict[str, Any]:
-        """Get translation statistics"""
-        if language:
-            if language not in self.translations:
-                return {"error": f"Language {language} not indexed"}
-
-            return {
-                "language": language,
-                "total_translations": len(self.translations[language]),
-                "indexed_words": len(self.word_index.get(language, {}))
-            }
-        else:
-            return {
-                "indexed_languages": list(self.translations.keys()),
-                "total_by_language": {
-                    lang: len(trans) for lang, trans in self.translations.items()
-                }
-            }
-
-
-class OdooModelVisitor(ast.NodeVisitor):
-    """AST visitor to extract Odoo model information"""
-
-    def __init__(self, source_file: str):
-        self.models = []
-        self.source_file = source_file
-        self.current_class = None
-        self.current_fields = []
-
-    def visit_ClassDef(self, node):
-        """Visit class definitions"""
-        is_model = False
-        for base in node.bases:
-            if isinstance(base, ast.Attribute):
-                if base.attr in ['Model', 'TransientModel', 'AbstractModel']:
-                    is_model = True
-                    break
-            elif isinstance(base, ast.Name):
-                if base.id in ['Model', 'TransientModel', 'AbstractModel']:
-                    is_model = True
-                    break
-
-        if is_model:
-            self.current_class = node.name
-            self.current_fields = []
-
-            model_info = {
-                'name': node.name,
-                'technical_name': None,
-                'description': None,
-                'inherits': [],
-                'fields': [],
-                'methods': [],
-                'file': self.source_file
-            }
-
-            for item in node.body:
-                if isinstance(item, ast.Assign):
-                    for target in item.targets:
-                        if isinstance(target, ast.Name):
-                            if target.id == '_name' and isinstance(item.value, ast.Constant):
-                                model_info['technical_name'] = item.value.value
-                            elif target.id == '_description' and isinstance(item.value, ast.Constant):
-                                model_info['description'] = item.value.value
-                            elif target.id == '_inherit':
-                                if isinstance(item.value, ast.Constant):
-                                    model_info['inherits'] = [item.value.value]
-                                elif isinstance(item.value, ast.List):
-                                    model_info['inherits'] = [
-                                        elt.value for elt in item.value.elts
-                                        if isinstance(elt, ast.Constant)
-                                    ]
-                            elif isinstance(item.value, ast.Call):
-                                if isinstance(item.value.func, ast.Attribute):
-                                    if item.value.func.attr in ['Char', 'Text', 'Integer', 'Float',
-                                                                'Boolean', 'Date', 'Datetime',
-                                                                'Many2one', 'One2many', 'Many2many',
-                                                                'Selection', 'Binary', 'Html']:
-                                        field_info = self._parse_field(target.id, item.value)
-                                        model_info['fields'].append(field_info)
-
-                elif isinstance(item, ast.FunctionDef):
-                    if not item.name.startswith('_'):
-                        model_info['methods'].append(item.name)
-
-            self.models.append(model_info)
-
-        self.generic_visit(node)
-
-    def _parse_field(self, field_name: str, call_node: ast.Call) -> Dict[str, Any]:
-        """Parse field definition"""
-        field_type = call_node.func.attr if isinstance(call_node.func, ast.Attribute) else 'Unknown'
-
-        field_info = {
-            'name': field_name,
-            'type': field_type,
-            'parameters': {}
-        }
-
-        for keyword in call_node.keywords:
-            if isinstance(keyword.value, ast.Constant):
-                field_info['parameters'][keyword.arg] = keyword.value.value
-            elif isinstance(keyword.value, ast.Name):
-                field_info['parameters'][keyword.arg] = keyword.value.id
-            elif isinstance(keyword.value, ast.Attribute):
-                field_info['parameters'][keyword.arg] = f"{keyword.value.value.id}.{keyword.value.attr}"
-
-        return field_info
 
 
 def parse_python_file(file_path: Path) -> List[Dict[str, Any]]:
@@ -1373,6 +1017,7 @@ async def handle_list_tools() -> List[Tool]:
         ])
 
     return tools
+
 
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:

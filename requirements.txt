@@ -1,8 +1,7 @@
-mcp==0.4.0
-fastapi==0.104.1
-uvicorn==0.24.0
-pydantic==2.5.0
-python-dotenv==1.0.0
-aiofiles==23.2.0
-python-multipart==0.0.6
-polib==1.2.0
+mcp
+polib
+numpy
+sentence_transformers
+faiss-cpu
+psutil
+chromadb
