@@ -30,6 +30,7 @@ import json
 import logging
 import gc
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Generator
 from collections import defaultdict
@@ -684,6 +685,160 @@ class ChromaTranslationManager:
         except Exception as e:
             logger.error(f"Failed to clear cache: {e}")
             return {"error": str(e)}
+
+    # Add this method to the ChromaTranslationManager class
+    def add_custom_translation(
+            self,
+            msgid: str,
+            msgstr: str,
+            language: str,
+            module: str = "custom",
+            source: str = "user",
+            confidence: float = 1.0
+    ) -> Dict[str, Any]:
+        """
+        Add a custom translation to ChromaDB
+
+        Args:
+            msgid: Original text
+            msgstr: Translated text
+            language: Language code
+            module: Module name (default: 'custom')
+            source: Source of translation (e.g., 'user', 'llm')
+            confidence: Confidence score (0.0 to 1.0)
+        """
+        if not self._initialize_model():
+            return {"error": "Model not initialized"}
+
+        if not msgid or not msgstr:
+            return {"error": "msgid and msgstr are required"}
+
+        collection = self._get_or_create_collection(language)
+        if not collection:
+            return {"error": f"Failed to get collection for {language}"}
+
+        try:
+            # Generate embedding for the msgid
+            embedding = self.model.encode(
+                [msgid],
+                normalize_embeddings=True,
+                show_progress_bar=False
+            )
+
+            # Generate unique ID
+            entry_id = self._generate_entry_id(msgid, module, language)
+
+            # Add to collection
+            collection.add(
+                ids=[entry_id],
+                embeddings=embedding.tolist(),
+                documents=[msgid],
+                metadatas=[{
+                    "msgstr": msgstr,
+                    "module": module,
+                    "language": language,
+                    "source": source,
+                    "confidence": confidence,
+                    "custom": True,
+                    "added_at": datetime.now().isoformat()
+                }]
+            )
+
+            # Update metadata
+            if language not in self.metadata["languages"]:
+                self.metadata["languages"][language] = {
+                    "modules": [module],
+                    "entry_count": 1,
+                    "custom_count": 1
+                }
+            else:
+                lang_meta = self.metadata["languages"][language]
+                if module not in lang_meta["modules"]:
+                    lang_meta["modules"].append(module)
+                lang_meta["entry_count"] = collection.count()
+                lang_meta["custom_count"] = lang_meta.get("custom_count", 0) + 1
+
+            self._save_metadata()
+
+            return {
+                "success": True,
+                "id": entry_id,
+                "msgid": msgid,
+                "msgstr": msgstr,
+                "language": language,
+                "module": module,
+                "source": source,
+                "confidence": confidence
+            }
+
+        except Exception as e:
+            logger.error(f"Error adding custom translation: {e}")
+            return {"error": str(e)}
+
+    def delete_custom_translation(
+            self,
+            entry_id: str,
+            language: str
+    ) -> Dict[str, Any]:
+        """
+        Delete a custom translation
+        """
+        collection = self._get_or_create_collection(language)
+        if not collection:
+            return {"error": f"Failed to get collection for {language}"}
+
+        try:
+            collection.delete(ids=[entry_id])
+
+            # Update metadata
+            if language in self.metadata["languages"]:
+                lang_meta = self.metadata["languages"][language]
+                lang_meta["entry_count"] = collection.count()
+                lang_meta["custom_count"] = max(0, lang_meta.get("custom_count", 0) - 1)
+                self._save_metadata()
+
+            return {"success": True, "deleted_id": entry_id}
+
+        except Exception as e:
+            logger.error(f"Error deleting custom translation: {e}")
+            return {"error": str(e)}
+
+    def get_custom_translations(
+            self,
+            language: str,
+            limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        """
+        Get all custom translations for a language
+        """
+        collection = self._get_or_create_collection(language)
+        if not collection:
+            return []
+
+        try:
+            # Get all entries and filter for custom ones
+            results = collection.get(
+                include=["documents", "metadatas"]
+            )
+
+            custom_translations = []
+            for i, metadata in enumerate(results["metadatas"]):
+                if metadata.get("custom"):
+                    custom_translations.append({
+                        "id": results["ids"][i],
+                        "msgid": results["documents"][i],
+                        "msgstr": metadata.get("msgstr", ""),
+                        "module": metadata.get("module", ""),
+                        "source": metadata.get("source", ""),
+                        "confidence": metadata.get("confidence", 1.0),
+                        "added_at": metadata.get("added_at", "")
+                    })
+
+            return custom_translations[:limit]
+
+        except Exception as e:
+            logger.error(f"Error getting custom translations: {e}")
+            return []
 
 
 # Usage example

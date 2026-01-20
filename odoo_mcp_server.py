@@ -1013,6 +1013,92 @@ async def handle_list_tools() -> List[Tool]:
                     },
                     "required": ["terms", "source_language", "target_language"]
                 }
+            ),
+            Tool(
+                name="add_custom_translation",
+                description="Add a custom translation to the translation database. Useful when LLM or user wants to save a preferred translation variant for future use. Custom translations are saved to ChromaDB and will be included in future searches alongside standard translations.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "msgid": {
+                            "type": "string",
+                            "description": "Original text (source term)"
+                        },
+                        "msgstr": {
+                            "type": "string",
+                            "description": "Translated text (your preferred translation)"
+                        },
+                        "language": {
+                            "type": "string",
+                            "description": "Target language code (e.g., 'ru', 'fr', 'de')"
+                        },
+                        "module": {
+                            "type": "string",
+                            "description": "Optional: Module name for context (default: 'custom')",
+                            "default": "custom"
+                        },
+                        "source": {
+                            "type": "string",
+                            "description": "Optional: Source of translation (e.g., 'user', 'llm', 'manual')",
+                            "default": "llm"
+                        },
+                        "confidence": {
+                            "type": "number",
+                            "description": "Optional: Confidence score 0.0-1.0 (default: 1.0)",
+                            "default": 1.0,
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                        }
+                    },
+                    "required": ["msgid", "msgstr", "language"]
+                }
+            ),
+            Tool(
+                name="get_custom_translations",
+                description="List all custom translations for a specific language. Shows user-added translations that will be used in future searches.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "language": {
+                            "type": "string",
+                            "description": "Language code to get custom translations for"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of custom translations to return",
+                            "default": 100
+                        }
+                    },
+                    "required": ["language"]
+                }
+            ),
+            Tool(
+                name="search_with_custom",
+                description="Search for translations including custom ones, with enhanced information about source. Shows whether matches are from standard Odoo translations or custom user/LLM-added translations.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "term": {
+                            "type": "string",
+                            "description": "Text to search for"
+                        },
+                        "language": {
+                            "type": "string",
+                            "description": "Target language code"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of results",
+                            "default": 10
+                        },
+                        "include_custom": {
+                            "type": "boolean",
+                            "description": "Include custom translations in results",
+                            "default": True
+                        }
+                    },
+                    "required": ["term", "language"]
+                }
             )
         ])
 
@@ -1244,8 +1330,131 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[TextCon
 
         return [TextContent(type="text", text=result)]
 
-    # [Previous tool implementations continue here...]
-    # I'll add the remaining tools in the next update
+    elif name == "add_custom_translation":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        msgid = arguments["msgid"]
+        msgstr = arguments["msgstr"]
+        language = arguments["language"]
+        module = arguments.get("module", "custom")
+        source = arguments.get("source", "llm")
+        confidence = arguments.get("confidence", 1.0)
+
+        result = translation_manager.add_custom_translation(
+            msgid, msgstr, language, module, source, confidence
+        )
+
+        if "error" in result:
+            return [TextContent(type="text", text=f"Error: {result['error']}")]
+
+        output = f"✅ Custom translation added successfully!\n\n"
+        output += f"Original: {result['msgid']}\n"
+        output += f"Translation: {result['msgstr']}\n"
+        output += f"Language: {result['language']}\n"
+        output += f"Module: {result['module']}\n"
+        output += f"Source: {result['source']}\n"
+        output += f"Confidence: {result['confidence']}\n"
+        output += f"Entry ID: {result['id']}\n\n"
+        output += "This translation will be used in future searches."
+
+        return [TextContent(type="text", text=output)]
+
+    elif name == "get_custom_translations":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        language = arguments["language"]
+        limit = arguments.get("limit", 100)
+
+        translations = translation_manager.get_custom_translations(language, limit)
+
+        if not translations:
+            return [TextContent(type="text", text=f"No custom translations found for language '{language}'")]
+
+        output = f"Custom Translations for {language} ({len(translations)} found):\n"
+        output += "=" * 80 + "\n\n"
+
+        for i, trans in enumerate(translations, 1):
+            output += f"{i}. Entry ID: {trans['id']}\n"
+            output += f"   Source: {trans['source']}\n"
+            output += f"   Original: {trans['msgid']}\n"
+            output += f"   Translation: {trans['msgstr']}\n"
+            output += f"   Module: {trans['module']}\n"
+            output += f"   Confidence: {trans['confidence']}\n"
+            output += f"   Added: {trans.get('added_at', 'unknown')}\n\n"
+
+        return [TextContent(type="text", text=output)]
+
+    elif name == "delete_custom_translation":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        entry_id = arguments["entry_id"]
+        language = arguments["language"]
+
+        result = translation_manager.delete_custom_translation(entry_id, language)
+
+        if "error" in result:
+            return [TextContent(type="text", text=f"Error: {result['error']}")]
+
+        return [TextContent(type="text", text=f"✅ Custom translation deleted successfully: {entry_id}")]
+
+    elif name == "search_with_custom":
+        if not polib:
+            return [TextContent(type="text", text="polib library not installed")]
+
+        if not translation_manager:
+            return [TextContent(type="text", text="Translation manager not initialized")]
+
+        term = arguments["term"]
+        language = arguments["language"]
+        limit = arguments.get("limit", 10)
+        include_custom = arguments.get("include_custom", True)
+
+        # Use the existing translate_term method which already includes custom translations
+        # (they're stored in the same ChromaDB collection)
+        results = translation_manager.translate_term(term, language, limit * 2)
+
+        if not results:
+            return [TextContent(type="text", text=f"No translations found for '{term}' in {language}")]
+
+        # Filter results if needed
+        if not include_custom:
+            results = [r for r in results if r.get('module') != 'custom']
+
+        output = f"Search results for '{term}' in {language}:\n"
+        output += "=" * 80 + "\n\n"
+
+        for i, result in enumerate(results[:limit], 1):
+            source_type = "🔄 CUSTOM" if result.get('module') == 'custom' else "📦 ODOO"
+
+            output += f"{i}. {source_type}\n"
+            output += f"   Match: {result['msgid']}\n"
+            output += f"   Translation: {result['msgstr']}\n"
+            output += f"   Module: {result['module']}\n"
+            output += f"   Score: {result['score']}\n"
+            output += f"   Type: {result['match_type']}\n\n"
+
+        # Check if custom translations exist for this term
+        all_custom = translation_manager.get_custom_translations(language, 100)
+        term_custom = [t for t in all_custom if term.lower() in t['msgid'].lower()]
+
+        if term_custom:
+            output += f"\n💡 Found {len(term_custom)} custom translation(s) related to this term:\n"
+            for custom in term_custom[:3]:
+                output += f"   • {custom['msgid']} → {custom['msgstr']} (source: {custom['source']})\n"
+
+        return [TextContent(type="text", text=output)]
 
     elif name == "find_module":
         module_name = arguments["module_name"]
