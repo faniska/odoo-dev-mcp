@@ -44,11 +44,11 @@ class Config:
     translation_custom_dir: Optional[Path] = None
 
     # Configurable limits
-    default_module_limit: int = 500
+    default_module_limit: int = 2000
     default_search_limit: int = 20
-    default_max_lines: int = 200
+    default_max_lines: int = 1000
     default_preview_lines: int = 100
-    default_view_limit: int = 100
+    default_view_limit: int = 1000
 
 
 config = Config()
@@ -77,7 +77,7 @@ def parse_xml_views(file_path: Path) -> List[Dict[str, Any]]:
         tree = ET.parse(file_path)
         root = tree.getroot()
 
-        for record in root.findall('.//record'):
+        for record in root.findall('.//record'): # ToDo find only ir.ui.view should be considered as view
             record_info = {
                 'id': record.get('id', ''),
                 'model': record.get('model', ''),
